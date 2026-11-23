@@ -28,6 +28,8 @@ jobs:
           - context: src/components/finops
             image: krr-analyzer
             version: v0.1.36
+          - context: src/nat-controller
+            image: nat-controller
     steps:
       - uses: actions/checkout@v4
       
