@@ -30,6 +30,23 @@ jobs:
             version: v0.1.36
           - context: src/nat-controller
             image: nat-controller
+          - context: src/waiting-room
+            image: waiting-room-frontend
+            target: frontend
+          - context: src/waiting-room
+            image: waiting-room-admission-gateway
+            target: admission-gateway
+          - context: src/waiting-room
+            image: waiting-room-ticket-api
+            target: ticket-api
+          - context: src/waiting-room
+            image: waiting-room-admission-worker
+            target: admission-worker
+          - context: src/waiting-room
+            image: waiting-room-socket
+            target: socket
+          - context: src/backend-queue
+            image: backend-queue
     steps:
       - uses: actions/checkout@v4
       
@@ -47,6 +64,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
+          target: ${{ matrix.target }}
           push: true
           tags: |
             ${{ steps.ecr.outputs.registry }}/${{ matrix.image }}:latest

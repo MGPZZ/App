@@ -1,0 +1,14 @@
+{
+  "name": "mgpzz-waiting-room",
+  "version": "1.0.0",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node frontend.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "ioredis": "^5.4.2",
+    "socket.io": "^4.8.1"
+  }
+}

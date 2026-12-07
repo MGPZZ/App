@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>서비스 접속 대기</title>
+  <style>
+    :root { font: 100%/1.6 system-ui,sans-serif; color: #142f30; background: #f3f7f6; }
+    body { min-height: 95vh; margin: 0; display: grid; place-items: center; }
+    main { width: min(28rem,84vw); }
+    h1 { font-size: clamp(1.7rem,5vw,2.4rem); margin: 0; }
+    #position { border-block: 1px solid #b9ceca; padding-block: 1.4rem; margin-block: 1.5rem; font-size: 1.45rem; }
+    #connection { color: #445e60; }
+    a { color: #005b50; }
+  </style>
+  <script src="/waiting-room/socket.io/socket.io.js" defer></script>
+  <script src="/waiting-room/waiting.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>서비스 접속 대기 중</h1>
+    <p>창을 열어 두시면 차례가 되었을 때 요청하신 페이지로 이동합니다.</p>
+    <p id="position" role="status">대기 순번을 확인하고 있습니다.</p>
+    <p id="connection"></p>
+    <noscript><p>순번을 확인하려면 페이지를 새로 고쳐 주세요. 차례가 되면 입장합니다.</p></noscript>
+  </main>
+</body>
+</html>
