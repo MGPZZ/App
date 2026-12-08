@@ -25,11 +25,38 @@ function createClient(settings = {}) {
 
 // All state transitions use the primary's clock and one Cluster hash slot.
 const transition = `
-local queue, heartbeats, reserved, active, sequence, capacity, channel = unpack(KEYS)
+local queue, heartbeats, reserved, active, sequence, capacity, channel, processed = unpack(KEYS)
 local op, token = ARGV[1], ARGV[2]
 local reserveMs, activeMs, queueMs = tonumber(ARGV[3]), tonumber(ARGV[4]), tonumber(ARGV[5])
 local clock = redis.call('TIME')
 local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
+local function keepQueue()
+  redis.call('PEXPIRE', queue, queueMs * 2)
+  redis.call('PEXPIRE', sequence, queueMs * 2)
+end
+if op == 'heartbeat' then
+  local renew, stale = {}, {}
+  for i = 8, #ARGV do
+    local id = ARGV[i]
+    if tonumber(redis.call('ZSCORE', heartbeats, id) or 0) > now then
+      renew[#renew + 1] = now + queueMs
+      renew[#renew + 1] = id
+    else
+      stale[#stale + 1] = id
+    end
+  end
+  if #renew > 0 then
+    redis.call('ZADD', heartbeats, 'XX', unpack(renew))
+    redis.call('PEXPIRE', heartbeats, queueMs * 2)
+    keepQueue()
+  end
+  return stale
+end
+local function processedNumber()
+  local first = redis.call('ZRANGE', queue, 0, 0, 'WITHSCORES')
+  if first[2] then return tonumber(first[2]) - 1 end
+  return tonumber(redis.call('GET', sequence) or 0)
+end
 local function trim(key)
   redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
 end
@@ -62,6 +89,8 @@ if op == 'admit' then
       end
     end
   end
+  local progress = tostring(processedNumber())
+  if redis.call('GET', processed) ~= progress then redis.call('SET', processed, progress) end
   return {promoted,redis.call('ZCARD',queue),redis.call('ZCARD',active),redis.call('ZCARD',reserved)}
 end
 if redis.call('ZSCORE', active, token) then
@@ -76,13 +105,15 @@ if redis.call('ZSCORE', reserved, token) then
   end
   return {'reserved',0,now}
 end
-local position = redis.call('ZRANK', queue, token)
-if position then
+local index = redis.call('ZSCORE', queue, token)
+if index then
   if tonumber(redis.call('ZSCORE',heartbeats,token) or 0) > now then
     addLease(heartbeats,token,queueMs)
-    redis.call('PEXPIRE',queue,queueMs * 2)
-    redis.call('PEXPIRE',sequence,queueMs * 2)
-    return {'queued',position+1,now}
+    keepQueue()
+    local progress = redis.call('GET', processed)
+    progress = progress and tonumber(progress) or processedNumber()
+    index = tonumber(index)
+    return {'queued',math.max(1, index-progress),now,index,progress}
   end
   redis.call('ZREM', queue, token)
   redis.call('ZREM', heartbeats, token)
@@ -94,17 +125,17 @@ if length == 0 and slots() > 0 then
   return {'reserved',0,now}
 end
 if length >= tonumber(ARGV[7]) then return {'full',0,now} end
-local index = redis.call('INCR',sequence)
+index = redis.call('INCR',sequence)
+if index == 1 then redis.call('SET', processed, 0) end
 redis.call('ZADD',queue,index,token)
 addLease(heartbeats,token,queueMs)
-redis.call('PEXPIRE',queue,queueMs * 2)
-redis.call('PEXPIRE',sequence,queueMs * 2)
+keepQueue()
 return {'queued',length+1,now}
 `;
 
 function createStore(client, settings = {}) {
   const prefix = (settings.prefix || '') + '{waiting-room}:';
-  const keys = ['queue','heartbeats','reserved','active','sequence','capacity','admissions'].map(k => prefix + k);
+  const keys = ['queue','heartbeats','reserved','active','sequence','capacity','admissions', 'processed'].map(k => prefix + k);
   const args = [
     settings.reservedTtl ?? positive('RESERVED_TTL_MS', 45000),
     settings.activeTtl ?? positive('ACTIVE_TTL_MS', 120000),
@@ -113,14 +144,17 @@ function createStore(client, settings = {}) {
     settings.maxQueue ?? positive('MAX_QUEUE_LENGTH', 100000),
   ];
   client.defineCommand('waitingTransition', { numberOfKeys: keys.length, lua: transition });
-  const run = (op, value) => client.waitingTransition(...keys, op, value, ...args);
+  const run = (op, value, ...tickets) => client.waitingTransition(...keys, op, value, ...args, ...tickets);
   async function ticket(op, token) {
-    const [state, position, version] = await run(op, token);
+    const [state, position, version, sequence, processed] = await run(op, token);
+    if (sequence !== undefined) return { state, position, version, sequence, processed };
     return { state, position, version };
   }
   return {
     issue: token => ticket('issue', token), touch: token => ticket('touch', token),
     status: token => ticket('status', token), admit: count => run('admit', count),
+    heartbeat: tokens => run('heartbeat', '', ...tokens),
+    queueProgress: async () => Number(await client.get(prefix + 'processed')),
     ready: () => client.exists(keys[0]), clear: () => client.del(...keys),
   };
 }

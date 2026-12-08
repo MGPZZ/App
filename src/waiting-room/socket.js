@@ -1,10 +1,12 @@
 'use strict';
 
 const http = require('node:http');
-const { positive, createClient, admissionChannel } = require('./valkey');
+const { positive, createClient, createStore, admissionChannel } = require('./valkey');
 const { cookieTicket, validTicket, send, fail, cadence, ticketClient } = require('./http');
 
-function createSocketServer(tickets, subscriber) {
+const waitingRoom = 'waiting';
+
+function createSocketServer(tickets, subscriber, store) {
   const { Server } = require('socket.io');
   const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/metrics') {
@@ -29,26 +31,59 @@ function createSocketServer(tickets, subscriber) {
       } catch { done(null, false); }
     },
   });
-  io.on('connection', socket => {
+  let lastProgress;
+  io.on('connection', async socket => {
     const token = cookieTicket(socket.handshake.headers.cookie);
     socket.join(token);
-    let timer;
-    socket.on('disconnect', () => clearTimeout(timer));
-    async function update() {
-      try {
-        const { state, position, version } = await tickets('status', token);
-        if (!socket.connected) return;
-        const retryMs = cadence(position);
-        socket.emit('status', { state, position, version, retryMs });
-        if (state === 'queued') timer = setTimeout(update, retryMs);
-      } catch {
-        if (socket.connected) socket.disconnect(true);
+    try {
+      const snapshot = await tickets('status', token);
+      if (!socket.connected) return;
+      socket.emit('status', { ...snapshot, retryMs: cadence(snapshot.position) });
+      if (snapshot.state === 'queued') {
+        socket.data.ticket = token;
+        socket.join(waitingRoom);
+        if (lastProgress !== undefined) socket.emit('progress', lastProgress);
       }
+    } catch {
+      if (socket.connected) socket.disconnect(true);
     }
-    update();
+  });
+  repeat(12000, async () => {
+    const processed = await store.queueProgress();
+    if (processed === lastProgress) return;
+    lastProgress = processed;
+    io.to(waitingRoom).emit('progress', processed);
+  });
+  const heartbeatMs = Math.min(20000, Math.max(1, Math.floor(positive('QUEUE_TTL_MS', 90000) / 3)));
+  repeat(heartbeatMs, async () => {
+    const tokens = new Set();
+    for (const socket of io.sockets.sockets.values()) {
+      if (socket.rooms.has(waitingRoom)) tokens.add(socket.data.ticket);
+    }
+    const queued = [...tokens];
+    for (let i = 0; i < queued.length; i += 256) {
+      const stale = await store.heartbeat(queued.slice(i, i + 256));
+      for (const token of stale) io.in(token).disconnectSockets(true);
+    }
   });
   const subscriberReady = subscribeAdmissions(subscriber, io);
   return { server, io };
+
+  function repeat(delay, run) {
+    let running = false;
+    const timer = setInterval(async () => {
+      if (running) return;
+      running = true;
+      try {
+        await run();
+      } catch (error) {
+        console.error('Waiting-room refresh failed', error.message);
+      } finally {
+        running = false;
+      }
+    }, delay);
+    server.once('close', () => clearInterval(timer));
+  }
 }
 
 function subscribeAdmissions(client, io) {
@@ -66,14 +101,16 @@ function subscribeAdmissions(client, io) {
     const [token, time] = message.split(':');
     if (!validTicket(token) || !Number.isSafeInteger(Number(time))) return;
     io.to(token).emit('status', { state: 'reserved', position: 0, version: Number(time), retryMs: 2000 });
+    io.in(token).socketsLeave(waitingRoom);
   });
   return () => subscribed && client.status === 'ready';
 }
 
 if (require.main === module) {
   const subscriber = createClient();
-  const { server, io } = createSocketServer(ticketClient(), subscriber);
+  const client = createClient();
+  const { server, io } = createSocketServer(ticketClient(), subscriber, createStore(client));
   server.listen(positive('PORT', 8080));
-  process.on('SIGTERM', () => { subscriber.disconnect(); io.close(); });
+  process.on('SIGTERM', () => { subscriber.disconnect(); client.disconnect(); io.close(); });
 }
 module.exports = { createSocketServer, subscribeAdmissions };

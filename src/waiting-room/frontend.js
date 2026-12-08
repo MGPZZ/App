@@ -25,9 +25,10 @@ function createFrontend({ tickets }) {
       if (!waiting && !status) return send(res, 404, 'Unknown path');
       if (req.method !== 'GET') return send(res, 405, 'Method not allowed');
       const token = cookieTicket(req.headers.cookie);
-      const { state, position, version } = token ? await tickets('status', token) : { state: 'missing' };
+      const snapshot = token ? await tickets('status', token) : { state: 'missing' };
+      const { state, position } = snapshot;
       if (status) {
-        return send(res, 200, JSON.stringify({ state, position, version, retryMs: cadence(position) }), 'application/json');
+        return send(res, 200, JSON.stringify({ ...snapshot, retryMs: cadence(position) }), 'application/json');
       }
       if (['missing', 'active', 'reserved'].includes(state)) {
         res.setHeader('location', returnPath(url.searchParams.get('return')));
