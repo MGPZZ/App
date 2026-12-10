@@ -1,11 +1,54 @@
 'use strict';
 
 const http = require('node:http');
-const { createRoutes } = require('./kubernetes');
-const { positive } = require('./valkey');
+const { createRoutes, createEndpointWatch, createLeastRequests } = require('./kubernetes');
+const { createClient, createStore, positive } = require('./valkey');
 const { cookieName, cookieTicket, returnPath, send, fail, ticketClient } = require('./http');
 
 const admitted = state => state === 'active' || state === 'reserved';
+
+function createResponseDelayTracker(pauseAdmissions, slowResponseMs, recoveryMs) {
+  const renewalMs = Math.max(1, Math.min(1000, Math.floor(recoveryMs / 3)));
+  let slowRequests = 0;
+  let renewTimer;
+  let renewing = false;
+
+  async function renew() {
+    if (renewing) return;
+    renewing = true;
+    try {
+      await pauseAdmissions(recoveryMs);
+    } catch (error) {
+      console.error('Unable to pause new admissions:', error.message);
+    } finally {
+      renewing = false;
+    }
+  }
+
+  return () => {
+    let counted = false;
+    const timeout = setTimeout(() => {
+      counted = true;
+      slowRequests += 1;
+      if (renewTimer) return;
+      renewTimer = setInterval(() => {
+        if (slowRequests) {
+          renew();
+        } else {
+          clearInterval(renewTimer);
+          renewTimer = undefined;
+        }
+      }, renewalMs).unref();
+      renew();
+    }, slowResponseMs).unref();
+    return () => {
+      clearTimeout(timeout);
+      if (!counted) return;
+      counted = false;
+      slowRequests -= 1;
+    };
+  };
+}
 
 // Connection may name additional hop-by-hop fields on either side.
 function endToEnd(headers) {
@@ -17,7 +60,30 @@ function endToEnd(headers) {
   return result;
 }
 
-function proxy(req, res, target, secure) {
+function forward(req, res, target, { headers, path, trackResponse, updateResponseHeaders }) {
+  let responseStarted = false;
+  let stopTracking;
+  const upstream = http.request(target, { method: req.method, headers, path }, incoming => {
+    responseStarted = true;
+    stopTracking?.();
+    const outgoing = endToEnd(incoming.headers);
+    updateResponseHeaders?.(outgoing);
+    res.writeHead(incoming.statusCode, outgoing);
+    incoming.on('error', () => res.destroy());
+    incoming.pipe(res);
+  });
+  upstream.once('finish', () => {
+    if (!responseStarted) stopTracking = trackResponse?.();
+  });
+  upstream.once('close', () => stopTracking?.());
+  upstream.setTimeout(15000, () => upstream.destroy(Error('Bank upstream timeout')));
+  upstream.on('error', () => fail(res));
+  res.on('close', () => { if (!res.writableFinished) upstream.destroy(); });
+  req.on('error', () => upstream.destroy());
+  req.pipe(upstream);
+}
+
+function proxyFrontend(req, res, target, secure, trackResponse) {
   const headers = endToEnd(req.headers);
   const bankCookies = (headers.cookie || '').split(';').map(c => c.trim()).filter(c => c && !c.startsWith(cookieName + '='));
   if (bankCookies.length) headers.cookie = bankCookies.join('; ');
@@ -26,8 +92,7 @@ function proxy(req, res, target, secure) {
   headers['x-forwarded-host'] = req.headers.host;
   headers['x-forwarded-proto'] = secure ? 'https' : 'http';
   delete headers.forwarded;
-  const upstream = http.request(target, { method: req.method, headers, path: req.url }, incoming => {
-    const outgoing = endToEnd(incoming.headers);
+  const updateResponseHeaders = outgoing => {
     // Bank builds absolute redirects using its configured scheme, which defaults to HTTP.
     if (secure && typeof outgoing.location === 'string' && outgoing.location.startsWith('http://')) {
       try {
@@ -42,18 +107,39 @@ function proxy(req, res, target, secure) {
     const bank = (outgoing['set-cookie'] || []).filter(c => !c.startsWith(cookieName + '='));
     if (cookie || bank.length) outgoing['set-cookie'] = [...(cookie ? [cookie] : []), ...bank];
     else delete outgoing['set-cookie'];
-    res.writeHead(incoming.statusCode, outgoing);
-    incoming.on('error', () => res.destroy());
-    incoming.pipe(res);
-  });
-  upstream.setTimeout(15000, () => upstream.destroy(Error('Bank upstream timeout')));
-  upstream.on('error', () => fail(res));
-  res.on('close', () => { if (!res.writableFinished) upstream.destroy(); });
-  req.on('error', () => upstream.destroy());
-  req.pipe(upstream);
+  };
+  return forward(req, res, target, { headers, path: req.url, trackResponse, updateResponseHeaders });
 }
 
-function createAdmissionGateway({ tickets, routes, settings = {} }) {
+function trackRequest(res, release) {
+  if (res.destroyed || res.writableEnded) {
+    release();
+    return false;
+  }
+  res.once('finish', release);
+  res.once('close', release);
+  return true;
+}
+
+function createBackendGateway(services, endpoints) {
+  const allowed = new Set(services);
+  const claim = createLeastRequests(endpoints);
+  return (req, res) => {
+    try {
+      const match = /^\/backends\/([a-z][a-z0-9-]{0,62})(\/.*)$/.exec(req.url);
+      if (!match || !allowed.has(match[1])) return send(res, 404, 'Unknown backend');
+      const [, service, path] = match;
+      if (path.startsWith('//')) return send(res, 400, 'Invalid path');
+      const { url: target, release } = claim(service);
+      if (!trackRequest(res, release)) return;
+      const headers = endToEnd(req.headers);
+      delete headers.host;
+      return forward(req, res, target, { headers, path });
+    } catch { return fail(res); }
+  };
+}
+
+function createAdmissionGateway({ tickets, routes, trackResponse, settings = {} }) {
   const secure = settings.secureCookie ?? true;
   return async (req, res) => {
     try {
@@ -81,7 +167,11 @@ function createAdmissionGateway({ tickets, routes, settings = {} }) {
         res.setHeader('Retry-After', '10');
         return send(res, 429, '대기열이 가득 찼습니다. 잠시 후 다시 시도해 주세요.');
       }
-      if (admitted(snapshot.state)) return proxy(req, res, await routes.target(token), secure);
+      if (admitted(snapshot.state)) {
+        const { url: target, release } = await routes.target(token);
+        if (!trackRequest(res, release)) return;
+        return proxyFrontend(req, res, target, secure, trackResponse);
+      }
       if (snapshot.state !== 'queued') return fail(res);
       if (req.method !== 'GET') {
         res.setHeader('retry-after', '5');
@@ -94,10 +184,32 @@ function createAdmissionGateway({ tickets, routes, settings = {} }) {
 }
 
 if (require.main === module) {
+  const controller = new AbortController();
+  const endpoints = createEndpointWatch();
+  const client = createClient();
+  const store = createStore(client);
+  const trackResponse = createResponseDelayTracker(store.pauseAdmissions,
+    positive('ADMISSION_SLOW_RESPONSE_MS', 1500), positive('ADMISSION_RECOVERY_MS', 5000));
   const server = http.createServer(createAdmissionGateway({
-    tickets: ticketClient(), routes: createRoutes(),
+    tickets: ticketClient(), routes: createRoutes(undefined, undefined, endpoints), trackResponse,
     settings: { secureCookie: process.env.SECURE_COOKIE !== 'false' },
   }));
   server.listen(positive('PORT', 8080));
+  endpoints.run(controller.signal);
+  const services = (process.env.BACKEND_SERVICES || '').split(',').filter(Boolean);
+  let backendServer;
+  if (services.length) {
+    const backendEndpoints = createEndpointWatch({ namespace: process.env.BACKEND_NAMESPACE || 'backend', services });
+    backendServer = http.createServer(createBackendGateway(services, backendEndpoints));
+    backendServer.listen(positive('BACKEND_ROUTER_PORT', 8087));
+    backendEndpoints.run(controller.signal);
+  }
+  const stop = () => {
+    controller.abort();
+    backendServer?.close();
+    server.close(() => client.disconnect());
+  };
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
 }
-module.exports = { createAdmissionGateway };
+module.exports = { createAdmissionGateway, createBackendGateway, createResponseDelayTracker };

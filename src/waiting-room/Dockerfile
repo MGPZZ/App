@@ -6,8 +6,9 @@ USER node
 EXPOSE 8080
 
 FROM base AS admission-worker
-COPY admission-worker.js kubernetes.js valkey.js ./
-CMD ["node", "admission-worker.js"]
+COPY admission-worker.js kubernetes.js valkey.js ./waiting-room/
+COPY --from=backend_queue /server.js /worker.js /queue.js /valkey.js ./backend-queue/
+CMD ["node", "waiting-room/admission-worker.js"]
 
 FROM base AS ticket-api
 COPY ticket-api.js http.js valkey.js ./

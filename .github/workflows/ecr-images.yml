@@ -45,6 +45,7 @@ jobs:
           - context: src/waiting-room
             image: waiting-room-admission-worker
             target: admission-worker
+            build_contexts: backend_queue=src/backend-queue
           - context: src/waiting-room
             image: waiting-room-socket
             target: socket
@@ -79,6 +80,7 @@ jobs:
         with:
           context: ${{ matrix.context }}
           target: ${{ matrix.target }}
+          build-contexts: ${{ matrix.build_contexts }}
           push: true
           tags: |
             ${{ !matrix.immutable && format('{0}/{1}:latest', steps.ecr.outputs.registry, matrix.image) || '' }}

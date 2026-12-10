@@ -42,78 +42,118 @@ function readBody(req, limit, timeoutMs) {
   });
 }
 
-function forward(payload, res, target, signal) {
-  const origin = new URL(target.url);
+function relay(origin, options, body, res, signal, timeout) {
   const transport = origin.protocol === 'https:' ? https : http;
-  const timeout = AbortSignal.timeout(target.requestMs);
-  const combined = AbortSignal.any([signal, timeout]);
   return new Promise((resolve, reject) => {
-    const outgoing = transport.request(origin, { path: payload.path, method: payload.method, headers: payload.headers,
-      signal: combined }, upstream => {
+    const outgoing = transport.request(origin, { ...options, signal }, upstream => {
       res.writeHead(upstream.statusCode, headersForHop(upstream.headers));
       pipeline(upstream, res).then(resolve, reject);
     });
-    outgoing.once('error', () => reject(failure(timeout.aborted ? 504 : 502)));
-    outgoing.end(Buffer.from(payload.body, 'base64'));
+    outgoing.once('error', () => reject(failure(timeout?.aborted ? 504 : 502)));
+    outgoing.end(body);
   });
 }
 
-function createHandler(target, queue, state, dispatch = forward) {
-  return async (req, res) => {
-    function send(status) {
-      if (res.destroyed || res.writableEnded) return;
-      if (res.headersSent) { res.destroy(); return; }
-      res.writeHead(status, { 'cache-control': 'no-store', connection: 'close' });
-      res.end(http.STATUS_CODES[status]);
-    }
-    // Draining an incomplete upload after a local rejection must not keep a socket alive.
-    req.on('error', () => {});
-    if (state.draining || state.open >= state.maxOpen) { send(503); return; }
-    state.open++;
-    const id = randomUUID();
-    const client = new AbortController();
-    const onClose = () => { if (!res.writableFinished) client.abort(); };
-    res.once('close', onClose);
-    let waitTimer, phase = 'reading';
-    try {
-      if (!req.url.startsWith('/') || req.url.startsWith('//')) throw failure(400);
-      const body = await readBody(req, state.maxBody, state.bodyMs);
-      const headers = headersForHop(req.headers);
-      if (body.length || req.headers['content-length'] !== undefined) headers['content-length'] = body.length;
-      if (client.signal.aborted) return;
-      const deadline = performance.now() + target.waitMs;
-      waitTimer = setTimeout(() => send(503), target.waitMs);
-      phase = 'waiting';
-      let result = await queue.enqueue(target, id, {
-        method: req.method, path: req.url, headers, body: body.toString('base64')
-      });
-      while (result.state === 'wait' && !client.signal.aborted && performance.now() < deadline) {
-        await sleep(Math.min(10, deadline - performance.now()), undefined, { signal: client.signal });
-        if (performance.now() >= deadline) break;
-        result = await queue.claim(target, id);
-      }
-      clearTimeout(waitTimer);
-      if (result.state === 'run') phase = 'reserved';
-      if (result.state !== 'run' || client.signal.aborted || res.writableEnded || performance.now() >= deadline) {
-        if (result.state !== 'wait' && result.state !== 'run') phase = 'done';
-        throw failure(503);
-      }
-      // Once dispatched, transport failure cannot prove the bank stopped processing.
-      phase = 'forwarding';
-      await dispatch(result.payload, res, target, client.signal);
-      phase = 'reserved';
-    } catch (error) {
-      send(error.status || 503);
-    } finally {
-      clearTimeout(waitTimer);
-      res.off('close', onClose);
-      try {
-        if (phase === 'reserved') await queue.release(target, id);
-        if (phase === 'waiting') await queue.cancel(target, id);
-      } catch { /* Expiring leases and queue deadlines recover after a Valkey outage. */ }
-      state.open--;
-    }
-  };
+function forward(payload, res, target, signal, routerOrigin) {
+  const timeout = AbortSignal.timeout(target.requestMs);
+  const origin = routerOrigin ?? new URL(target.url);
+  const path = routerOrigin ? '/backends/' + encodeURIComponent(target.name) + payload.path : payload.path;
+  return relay(origin, { path, method: payload.method, headers: payload.headers },
+    Buffer.from(payload.body, 'base64'), res, AbortSignal.any([signal, timeout]), timeout);
 }
 
-module.exports = { createHandler };
+function handoff(workerOrigin, target, id, res, signal) {
+  const path = '/requests/' + encodeURIComponent(target.name) + '/' + id;
+  return relay(workerOrigin, { path, method: 'POST' }, undefined, res, signal);
+}
+
+async function serve(req, res, state, handle) {
+  // Draining an incomplete upload after a local rejection must not keep a socket alive.
+  req.on('error', () => {});
+  const client = new AbortController();
+  const onClose = () => { if (!res.writableFinished) client.abort(); };
+  res.once('close', onClose);
+  state.open++;
+  try {
+    if (state.draining) throw failure(503);
+    await handle(client.signal);
+  } catch (error) {
+    if (res.destroyed || res.writableEnded) return;
+    if (res.headersSent) { res.destroy(); return; }
+    const status = error.status || 503;
+    res.writeHead(status, { 'cache-control': 'no-store', connection: 'close' });
+    res.end(http.STATUS_CODES[status]);
+  } finally {
+    res.off('close', onClose);
+    state.open--;
+  }
+}
+
+async function cleanup(action, target, id) {
+  try { await action(target, id); }
+  catch { /* Leases recover after a Valkey outage. */ }
+}
+
+async function dispatchClaim(result, res, target, id, signal, queue, dispatch) {
+  if (!signal.aborted && !res.writableEnded && !res.destroyed) {
+    // A failed transport cannot prove a mutation has stopped. Leave its lease to expire.
+    await dispatch(result.payload, res, target, signal);
+  }
+  await cleanup(queue.release, target, id);
+}
+
+function createHandler(target, queue, state, workerOrigin, dispatch = forward) {
+  return (req, res) => serve(req, res, state, async signal => {
+    if (!req.url.startsWith('/') || req.url.startsWith('//')) throw failure(400);
+    const body = await readBody(req, state.maxBody, state.bodyMs);
+    const headers = headersForHop(req.headers);
+    if (body.length || req.headers['content-length'] !== undefined) headers['content-length'] = body.length;
+    if (signal.aborted) return;
+    const id = randomUUID();
+    const payload = { method: req.method, path: req.url, headers, body: body.toString('base64') };
+    let cancel = true;
+    try {
+      const result = await queue.enqueue(target, id, payload);
+      if (result.state === 'run') {
+        cancel = false;
+        await dispatchClaim(result, res, target, id, signal, queue, dispatch);
+      } else if (result.state === 'wait' && !signal.aborted) {
+        await handoff(workerOrigin, target, id, res, signal);
+        cancel = false;
+      } else if (!signal.aborted) {
+        throw failure(503);
+      }
+    } finally {
+      if (cancel) await cleanup(queue.cancel, target, id);
+    }
+  });
+}
+
+function createWorkerHandler(targets, queue, state, dispatch = forward, routerOrigin) {
+  const byName = new Map(targets.map(target => [target.name, target]));
+  const dispatchToBackend = (payload, res, target, signal) => dispatch(payload, res, target, signal, routerOrigin);
+  return (req, res) => serve(req, res, state, async signal => {
+    const match = /^\/requests\/([a-z][a-z0-9-]{0,62})\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/.exec(req.url);
+    if (req.method !== 'POST' || !match || !byName.has(match[1])) throw failure(404);
+    req.resume();
+    const target = byName.get(match[1]);
+    const id = match[2];
+    let claimed = false;
+    try {
+      while (!signal.aborted) {
+        const result = await queue.claim(target, id);
+        if (result.state === 'run') {
+          claimed = true;
+          await dispatchClaim(result, res, target, id, signal, queue, dispatchToBackend);
+          return;
+        }
+        if (result.state !== 'wait') throw failure(503);
+        await sleep(120 + Math.floor(Math.random() * 80), undefined, { signal });
+      }
+    } finally {
+      if (!claimed) await cleanup(queue.cancel, target, id);
+    }
+  });
+}
+
+module.exports = { createHandler, createWorkerHandler };
