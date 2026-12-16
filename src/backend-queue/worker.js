@@ -47,7 +47,7 @@ function relay(origin, options, body, res, signal, timeout) {
   return new Promise((resolve, reject) => {
     const outgoing = transport.request(origin, { ...options, signal }, upstream => {
       res.writeHead(upstream.statusCode, headersForHop(upstream.headers));
-      pipeline(upstream, res).then(resolve, reject);
+      pipeline(upstream, res).then(() => resolve(upstream.statusCode), reject);
     });
     outgoing.once('error', () => reject(failure(timeout?.aborted ? 504 : 502)));
     outgoing.end(body);
@@ -89,17 +89,23 @@ async function serve(req, res, state, handle) {
   }
 }
 
-async function cleanup(action, target, id) {
-  try { await action(target, id); }
+async function cleanup(action, target, id, ...args) {
+  try { await action(target, id, ...args); }
   catch { /* Leases recover after a Valkey outage. */ }
 }
 
 async function dispatchClaim(result, res, target, id, signal, queue, dispatch) {
+  let ok;
   if (!signal.aborted && !res.writableEnded && !res.destroyed) {
-    // A failed transport cannot prove a mutation has stopped. Leave its lease to expire.
-    await dispatch(result.payload, res, target, signal);
+    try {
+      ok = await dispatch(result.payload, res, target, signal) < 500;
+    } catch (error) {
+      // A failed transport cannot prove a mutation has stopped. Leave its lease to expire.
+      await cleanup(queue.fail, target, id);
+      throw error;
+    }
   }
-  await cleanup(queue.release, target, id);
+  await cleanup(queue.release, target, id, ok);
 }
 
 function createHandler(target, queue, state, workerOrigin, dispatch = forward) {
@@ -139,8 +145,11 @@ function createWorkerHandler(targets, queue, state, dispatch = forward, routerOr
     const target = byName.get(match[1]);
     const id = match[2];
     let claimed = false;
+    const giveUpAt = Date.now() + target.maxWaitMs;
     try {
       while (!signal.aborted) {
+        // Fail fast so callers do not hold their threads while the backend is saturated.
+        if (Date.now() > giveUpAt) throw failure(503);
         const result = await queue.claim(target, id);
         if (result.state === 'run') {
           claimed = true;

@@ -30,9 +30,13 @@ function settings(env = process.env) {
     if (ports.has(targetPort)) throw Error('Duplicate listener port ' + targetPort);
     ports.add(targetPort);
     const requestMs = integer(config.requestMs, 'requestMs');
+    const minLimit = integer(config.minLimit ?? 1, 'minLimit');
+    const maxLimit = integer(config.maxLimit ?? 200, 'maxLimit', minLimit);
     return { name, port: targetPort, url: serviceOrigin(config.url),
       slowResponseMs: integer(config.slowResponseMs ?? Math.min(1500, requestMs), 'slowResponseMs', 1, requestMs),
-      queueDelayMs: integer(config.queueDelayMs ?? 3000, 'queueDelayMs', 0),
+      initialLimit: integer(config.initialLimit ?? 10, 'initialLimit', minLimit, maxLimit),
+      minLimit, maxLimit,
+      maxWaitMs: integer(config.maxWaitMs ?? 1500, 'maxWaitMs'),
       requestMs };
   });
   const workerOrigin = mode === 'proxy' ? new URL(serviceOrigin(env.BACKEND_WORKER_URL ??
@@ -48,11 +52,14 @@ function adminHandler(state, readiness, waiting) {
       try {
         const queues = await waiting();
         res.setHeader('content-type', 'text/plain; version=0.0.4');
+        const series = (name, key) => ['# TYPE ' + name + ' gauge',
+          ...queues.map(([backend, stats]) => name + '{backend="' + backend + '"} ' + stats[key])];
         const metrics = [
           '# TYPE backend_queue_open_requests gauge',
           'backend_queue_open_requests ' + state.open,
-          '# TYPE backend_queue_waiting_requests gauge',
-          ...queues.map(([backend, count]) => 'backend_queue_waiting_requests{backend="' + backend + '"} ' + count),
+          ...series('backend_queue_waiting_requests', 'waiting'),
+          ...series('backend_queue_inflight_requests', 'inFlight'),
+          ...series('backend_queue_concurrency_limit', 'limit'),
         ];
         return res.end(metrics.join('\n') + '\n');
       } catch {
@@ -91,7 +98,7 @@ async function main() {
   }
   try {
     const readiness = () => Promise.all(config.targets.map(target => redis.exists('{backend:' + target.name + '}:running')));
-    const waiting = () => Promise.all(config.targets.map(async target => [target.name, await queue.waitingCount(target)]));
+    const waiting = () => Promise.all(config.targets.map(async target => [target.name, await queue.stats(target)]));
     const admin = adminHandler(state, readiness, waiting);
     if (config.mode === 'worker') {
       const work = createWorkerHandler(config.targets, queue, state, undefined, config.routerOrigin);
