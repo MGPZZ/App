@@ -7,45 +7,37 @@ const { cookieName, cookieTicket, returnPath, send, fail, ticketClient } = requi
 
 const admitted = state => state === 'active' || state === 'reserved';
 
-function createResponseDelayTracker(pauseAdmissions, slowResponseMs, recoveryMs) {
+// Pause new admissions only while at least slowPercent of the responses in the last windowMs were slow,
+// so a single slow page no longer closes the gate. A request still running at slowResponseMs counts as slow.
+function createResponseDelayTracker(pauseAdmissions, slowResponseMs, recoveryMs,
+  { windowMs = 10000, minSamples = 20, slowPercent = 10, now = Date.now } = {}) {
   const renewalMs = Math.max(1, Math.min(1000, Math.floor(recoveryMs / 3)));
-  let slowRequests = 0;
-  let renewTimer;
-  let renewing = false;
+  const samples = [];
+  let slowSamples = 0;
+  let lastPause = -Infinity;
 
-  async function renew() {
-    if (renewing) return;
-    renewing = true;
-    try {
-      await pauseAdmissions(recoveryMs);
-    } catch (error) {
-      console.error('Unable to pause new admissions:', error.message);
-    } finally {
-      renewing = false;
-    }
+  function record(slow) {
+    const time = now();
+    samples.push([time, slow]);
+    if (slow) slowSamples += 1;
+    while (samples[0][0] <= time - windowMs) if (samples.shift()[1]) slowSamples -= 1;
+    if (samples.length < minSamples || slowSamples * 100 < samples.length * slowPercent) return;
+    if (time - lastPause < renewalMs) return;
+    lastPause = time;
+    pauseAdmissions(recoveryMs).catch(error => console.error('Unable to pause new admissions:', error.message));
   }
 
   return () => {
-    let counted = false;
+    let recorded = false;
     const timeout = setTimeout(() => {
-      counted = true;
-      slowRequests += 1;
-      if (renewTimer) return;
-      renewTimer = setInterval(() => {
-        if (slowRequests) {
-          renew();
-        } else {
-          clearInterval(renewTimer);
-          renewTimer = undefined;
-        }
-      }, renewalMs).unref();
-      renew();
+      recorded = true;
+      record(true);
     }, slowResponseMs).unref();
     return () => {
       clearTimeout(timeout);
-      if (!counted) return;
-      counted = false;
-      slowRequests -= 1;
+      if (recorded) return;
+      recorded = true;
+      record(false);
     };
   };
 }

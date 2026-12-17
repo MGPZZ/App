@@ -14,9 +14,8 @@ function createWorker(routes, store, ttl, now = Date.now) {
       try {
         const targets = await routes.admissionTargets();
         const open = targets.length > 0 && targets.every(target => target.pods.length > 0);
-        const more = await store.admit(open);
+        await store.admit(open);
         readyUntil = started + ttl;
-        return more;
       } catch (error) {
         readyUntil = 0;
         await store.admit(false);
@@ -80,21 +79,14 @@ async function main() {
   server.listen(port);
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
-  let more = false;
-  let nextRefresh = 0;
+  // One AIMD admission round per interval.
   while (running) {
     try {
-      if (!more || Date.now() >= nextRefresh) {
-        nextRefresh = Date.now() + interval;
-        more = await worker.refresh();
-      } else {
-        more = await store.drain();
-      }
+      await worker.refresh();
     } catch (error) {
-      more = false;
       console.error('Admission refresh failed', error.message);
     }
-    if (running && !more) await sleep(interval);
+    if (running) await sleep(interval);
   }
   await closed;
   client.disconnect();

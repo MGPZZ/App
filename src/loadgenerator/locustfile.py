@@ -205,6 +205,9 @@ class AllTasks(SequentialTaskSet):
                     if r_hist.status_code > 200 and r_hist.status_code < 400:
                         response.success()
                         self.user.username = None
+                        # Leave the site like a real visitor: dropping the wr_ticket cookie sends the
+                        # next request back through the waiting room as a new arrival.
+                        self.user.client.cookies.clear()
                         # go to UnauthenticatedTasks
                         self.interrupt()
 

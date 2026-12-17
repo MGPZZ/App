@@ -25,9 +25,10 @@ function createClient(settings = {}) {
 
 // All state transitions use the primary's clock and one Cluster hash slot.
 const transition = `
-local queue, heartbeats, reserved, active, sequence, admissionOpen, channel, processed, slow = unpack(KEYS)
+local queue, heartbeats, reserved, active, sequence, admissionOpen, channel, processed, slow, admitLimit, admitCut = unpack(KEYS)
 local op, token = ARGV[1], ARGV[2]
 local reserveMs, activeMs, queueMs = tonumber(ARGV[3]), tonumber(ARGV[4]), tonumber(ARGV[5])
+local aimdInitial, aimdMax, aimdStep = tonumber(ARGV[8]), tonumber(ARGV[9]), tonumber(ARGV[10])
 local clock = redis.call('TIME')
 local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
 local function keepQueue()
@@ -36,7 +37,7 @@ local function keepQueue()
 end
 if op == 'heartbeat' then
   local renew, stale = {}, {}
-  for i = 8, #ARGV do
+  for i = 11, #ARGV do
     local id = ARGV[i]
     if tonumber(redis.call('ZSCORE', heartbeats, id) or 0) > now then
       renew[#renew + 1] = now + queueMs
@@ -80,23 +81,31 @@ if op == 'admit' then
     redis.call('DEL', admissionOpen)
   end
 end
-if op == 'admit' or op == 'drain' then
-  local open = canAdmit()
-  if open then
-    -- Bound the time a single script holds Valkey while a queue drains.
-    for _, id in ipairs(redis.call('ZRANGE', queue, 0, 255)) do
+-- AIMD admission: each round admits at most floor(limit) tickets. A fully used round grows the limit by
+-- aimdStep; while the gateway reports a slow frontend, admission stops and the limit halves every 5s.
+if op == 'admit' then
+  local limit = tonumber(redis.call('GET', admitLimit) or aimdInitial)
+  if redis.call('EXISTS', slow) == 1 then
+    if redis.call('SET', admitCut, 1, 'PX', 5000, 'NX') then limit = math.max(1, limit / 2) end
+  elseif redis.call('EXISTS', admissionOpen) == 1 then
+    local budget = math.min(256, math.floor(limit))
+    local admitted = 0
+    for _, id in ipairs(redis.call('ZRANGE', queue, 0, budget - 1)) do
       local expiry = tonumber(redis.call('ZSCORE', heartbeats, id) or 0)
       redis.call('ZREM', queue, id)
       redis.call('ZREM', heartbeats, id)
       if expiry > now then
+        admitted = admitted + 1
         addLease(reserved, id, reserveMs)
         redis.call('PUBLISH', channel, id .. ':' .. now)
       end
     end
+    if admitted >= budget then limit = math.min(aimdMax, limit + aimdStep) end
   end
+  redis.call('SET', admitLimit, tostring(limit), 'PX', activeMs * 5)
   local progress = tostring(processedNumber())
   if redis.call('GET', processed) ~= progress then redis.call('SET', processed, progress) end
-  return (open and redis.call('ZCARD', queue) > 0) and 1 or 0
+  return 0
 end
 if redis.call('ZSCORE', active, token) then
   if op == 'touch' then addLease(active, token, activeMs) end
@@ -140,13 +149,17 @@ return {'queued',length+1,now}
 
 function createStore(client, settings = {}) {
   const prefix = (settings.prefix || '') + '{waiting-room}:';
-  const keys = ['queue','heartbeats','reserved','active','sequence','admission-open','admissions','processed','slow'].map(k => prefix + k);
+  const keys = ['queue','heartbeats','reserved','active','sequence','admission-open','admissions','processed','slow',
+    'admit-limit','admit-cut'].map(k => prefix + k);
   const args = [
     settings.reservedTtl ?? positive('RESERVED_TTL_MS', 45000),
     settings.activeTtl ?? positive('ACTIVE_TTL_MS', 120000),
     settings.queueTtl ?? positive('QUEUE_TTL_MS', 90000),
     settings.admissionOpenTtl ?? positive('ADMISSION_OPEN_TTL_MS', 15000),
     settings.maxQueue ?? positive('MAX_QUEUE_LENGTH', 100000),
+    settings.initialLimit ?? positive('ADMISSION_INITIAL_LIMIT', 10),
+    settings.maxLimit ?? positive('ADMISSION_MAX_LIMIT', 200),
+    settings.limitStep ?? positive('ADMISSION_LIMIT_STEP', 5),
   ];
   client.defineCommand('waitingTransition', { numberOfKeys: keys.length, lua: transition });
   const run = (op, value, ...tickets) => client.waitingTransition(...keys, op, value, ...args, ...tickets);
@@ -158,8 +171,7 @@ function createStore(client, settings = {}) {
   return {
     issue: token => ticket('issue', token), touch: token => ticket('touch', token),
     status: token => ticket('status', token),
-    admit: async open => await run('admit', open ? '1' : '0') === 1,
-    drain: async () => await run('drain', '') === 1,
+    admit: open => run('admit', open ? '1' : '0'),
     pauseAdmissions: recoveryMs => client.set(prefix + 'slow', '1', 'PX', recoveryMs),
     heartbeat: tokens => run('heartbeat', '', ...tokens),
     queueProgress: async () => Number(await client.get(prefix + 'processed')),
