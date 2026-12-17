@@ -193,7 +193,7 @@ class AllTasks(SequentialTaskSet):
                         return
                 response.failure("login failed")
 
-        @task(1)
+        @task(5)
         def logout(self):
             """
             sends a /logout POST request
