@@ -24,19 +24,21 @@ import json
 import logging
 from contextlib import contextmanager
 from string import ascii_letters, digits
-from random import randint, random, choice
+from random import randint, random, choice, uniform
 
 from gevent import sleep
-from locust import HttpUser, TaskSet, SequentialTaskSet, task, between
+from locust import HttpUser, task, between
 from locust.exception import RescheduleTask, StopUser
 
 from waiting_room import WaitingRoom, WaitingRoomError
 
 MASTER_PASSWORD = "password"
+# Share of visits made by a first-time visitor (signup) instead of a returning one (login).
+NEW_VISITOR_RATIO = 0.3
 
 TRANSACTION_ACCT_LIST = [str(randint(1111100000, 1111199999)) for _ in range(50)]
 
-def signup_helper(locust, username):
+def signup_helper(user, username):
     """
     create a new user account in the system
     succeeds if token was returned
@@ -53,7 +55,7 @@ def signup_helper(locust, username):
                 "state":"WA",
                 "zip":"98103",
                 "ssn":"111-22-3333"}
-    with locust.user.bank_request("POST", "/signup", data=userdata) as response:
+    with user.bank_request("POST", "/signup", data=userdata) as response:
         for r_hist in response.history:
             if r_hist.cookies.get('token') is not None:
                 response.success()
@@ -70,154 +72,15 @@ def generate_username():
     """
     return ''.join(choice(ascii_letters + digits) for _ in range(15))
 
-class AllTasks(SequentialTaskSet):
-    """
-    wrapper for UnauthenticatedTasks and AuthenticatedTasks sets
-    """
-    @task
-    class UnauthenticatedTasks(TaskSet):
-        """
-        set of tasks to run before obtaining an auth token
-        """
-        @task(5)
-        def view_login(self):
-            """
-            load the /login page
-            fails if already logged on (redirects to /home)
-            """
-            with self.user.bank_request("GET", "/login") as response:
-                for r_hist in response.history:
-                    if r_hist.status_code > 200 and r_hist.status_code < 400:
-                        response.failure("Logged on: Got redirect to /home")
-
-        @task(5)
-        def view_signup(self):
-            """
-            load the /signup page
-            fails if not logged on (redirects to /home)
-            """
-            with self.user.bank_request("GET", "/signup") as response:
-                for r_hist in response.history:
-                    if r_hist.status_code > 200 and r_hist.status_code < 400:
-                        response.failure("Logged on: Got redirect to /home")
-
-        @task(1)
-        def signup(self):
-            """
-            sends POST request to /signup to create a new user
-            on success, exits UnauthenticatedTasks
-            """
-            # sign up
-            new_username = generate_username()
-            success = signup_helper(self, new_username)
-            if success:
-                # go to AuthenticatedTasks
-                self.user.username = new_username
-                self.interrupt()
-
-    @task
-    class AuthenticatedTasks(TaskSet):
-        """
-        set of tasks to run after obtaining an auth token
-        """
-        def on_start(self):
-            """
-            on start, deposit a large balance into each account
-            to ensure all payments are covered
-            """
-            self.deposit(1000000)
-
-        @task(10)
-        def view_index(self):
-            """
-            load the / page
-            fails if not logged on (redirects to /login)
-            """
-            with self.user.bank_request("GET", "/") as response:
-                for r_hist in response.history:
-                    if r_hist.status_code > 200 and r_hist.status_code < 400:
-                        response.failure("Not logged on: Got redirect to /login")
-
-        @task(10)
-        def view_home(self):
-            """
-            load the /home page (identical to /)
-            fails if not logged on (redirects to /login)
-            """
-            with self.user.bank_request("GET", "/home") as response:
-                for r_hist in response.history:
-                    if r_hist.status_code > 200 and r_hist.status_code < 400:
-                        response.failure("Not logged on: Got redirect to /login")
-
-        @task(5)
-        def payment(self, amount=None):
-            """
-            POST to /payment, sending money to other account
-            """
-            if amount is None:
-                amount = random() * 1000
-            transaction = {"account_num": choice(TRANSACTION_ACCT_LIST),
-                           "amount": amount,
-                           "uuid": generate_username()}
-            with self.user.bank_request("POST", "/payment", data=transaction) as response:
-                if response.url is None or "failed" in response.url:
-                    response.failure("payment failed")
-
-        @task(5)
-        def deposit(self, amount=None):
-            """
-            POST to /deposit, depositing external money into account
-            """
-            if amount is None:
-                amount = random() * 1000
-            acct_info = {"account_num": choice(TRANSACTION_ACCT_LIST),
-                         "routing_num":"111111111"}
-            transaction = {"account": json.dumps(acct_info),
-                           "amount": amount,
-                           "uuid": generate_username()}
-            with self.user.bank_request("POST", "/deposit", data=transaction) as response:
-                if response.url is None or "failed" in response.url:
-                    response.failure("deposit failed")
-
-        @task(5)
-        def login(self):
-            """
-            sends POST request to /login with stored credentials
-            succeeds if a token was returned
-            """
-            with self.user.bank_request("POST", "/login", data={"username": self.user.username,
-                                                              "password": MASTER_PASSWORD}) as response:
-                for r_hist in response.history:
-                    if r_hist.cookies.get('token') is not None:
-                        response.success()
-                        return
-                response.failure("login failed")
-
-        @task(5)
-        def logout(self):
-            """
-            sends a /logout POST request
-            fails if not logged in
-            exits AuthenticatedTasks
-            """
-            with self.user.bank_request("POST", "/logout") as response:
-                for r_hist in response.history:
-                    if r_hist.status_code > 200 and r_hist.status_code < 400:
-                        response.success()
-                        self.user.username = None
-                        # Leave the site like a real visitor: dropping the wr_ticket cookie sends the
-                        # next request back through the waiting room as a new arrival.
-                        self.user.client.cookies.clear()
-                        # go to UnauthenticatedTasks
-                        self.interrupt()
-
 
 class WebsiteUser(HttpUser):
     """
-    Locust class to simulate HTTP users
+    One visitor slot. Each task run is one visit:
+    arrive (through the waiting room) -> log in or sign up -> 1-2 transactions -> log out -> leave.
+    wait_time is the time away before the next visit.
     """
-    tasks = [AllTasks]
-    wait_time = between(1, 1)
+    wait_time = between(5, 15)
+    username = None
 
     def on_start(self):
         try:
@@ -225,13 +88,103 @@ class WebsiteUser(HttpUser):
         except WaitingRoomError as error:
             logging.error("Invalid load generator configuration: %s", error)
             raise StopUser() from error
-        while True:
-            try:
-                self.waiting_room.enter()
-                return
-            except WaitingRoomError as error:
-                logging.warning("Waiting Room entry failed: %s", error)
-                sleep(1)
+
+    @staticmethod
+    def think():
+        sleep(uniform(1, 3))
+
+    @task
+    def visit(self):
+        try:
+            # Landing on / sends an anonymous visitor to /login, queueing first if the room is closed.
+            with self.bank_request("GET", "/") as response:
+                if response.status_code != 200:
+                    response.failure("landing page unavailable")
+                    return
+            self.think()
+
+            if self.username is None or random() < NEW_VISITOR_RATIO:
+                self.bank_request_page("/signup")
+                self.think()
+                username = generate_username()
+                if not signup_helper(self, username):
+                    return
+                self.username = username
+                # Fund the new account so later payments are covered.
+                self.deposit(1000000)
+            else:
+                if not self.login():
+                    return
+            self.think()
+
+            for _ in range(randint(1, 2)):
+                choice((self.payment, self.deposit))()
+                self.think()
+                self.bank_request_page("/home")
+                self.think()
+
+            self.logout()
+        finally:
+            # Leave the site: the next visit is a fresh browser session with a new waiting-room ticket.
+            self.client.cookies.clear()
+
+    def bank_request_page(self, path):
+        with self.bank_request("GET", path):
+            pass
+
+    def login(self):
+        """
+        sends POST request to /login with stored credentials
+        succeeds if a token was returned
+        """
+        with self.bank_request("POST", "/login", data={"username": self.username,
+                                                       "password": MASTER_PASSWORD}) as response:
+            for r_hist in response.history:
+                if r_hist.cookies.get('token') is not None:
+                    response.success()
+                    return True
+            response.failure("login failed")
+            return False
+
+    def payment(self, amount=None):
+        """
+        POST to /payment, sending money to other account
+        """
+        if amount is None:
+            amount = random() * 1000
+        transaction = {"account_num": choice(TRANSACTION_ACCT_LIST),
+                       "amount": amount,
+                       "uuid": generate_username()}
+        with self.bank_request("POST", "/payment", data=transaction) as response:
+            if response.url is None or "failed" in response.url:
+                response.failure("payment failed")
+
+    def deposit(self, amount=None):
+        """
+        POST to /deposit, depositing external money into account
+        """
+        if amount is None:
+            amount = random() * 1000
+        acct_info = {"account_num": choice(TRANSACTION_ACCT_LIST),
+                     "routing_num":"111111111"}
+        transaction = {"account": json.dumps(acct_info),
+                       "amount": amount,
+                       "uuid": generate_username()}
+        with self.bank_request("POST", "/deposit", data=transaction) as response:
+            if response.url is None or "failed" in response.url:
+                response.failure("deposit failed")
+
+    def logout(self):
+        """
+        sends a /logout POST request
+        fails if not logged in
+        """
+        with self.bank_request("POST", "/logout") as response:
+            for r_hist in response.history:
+                if r_hist.status_code > 200 and r_hist.status_code < 400:
+                    response.success()
+                    return
+            response.failure("logout failed")
 
     @contextmanager
     def bank_request(self, method, path, **kwargs):
