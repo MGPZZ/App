@@ -15,7 +15,7 @@ function createTicketApi(store) {
       if (req.url === '/metrics' && req.method === 'GET') {
         return send(res, 200, '# TYPE waiting_room_ticket_requests_total counter\nwaiting_room_ticket_requests_total ' + requests + '\n', 'text/plain; version=0.0.4; charset=utf-8');
       }
-      const op = { '/issue': 'issue', '/status': 'status', '/touch': 'touch' }[req.url];
+      const op = { '/issue': 'issue', '/status': 'status', '/touch': 'touch', '/leave': 'leave' }[req.url];
       if (!op || req.method !== 'POST') return send(res, 404, 'Unknown operation');
       requests++;
       const token = op === 'issue' ? newTicket() : req.headers['x-waiting-room-ticket'];

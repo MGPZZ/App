@@ -13,6 +13,7 @@ const config = {
   canary: process.env.FRONTEND_CANARY_SERVICE || 'mak-app-preview',
   port: positive('FRONTEND_SERVICE_PORT', 80),
   route: process.env.UPSTREAM_HTTP_ROUTE_NAME || 'bank-frontend-upstreams',
+  backendNamespace: process.env.BACKEND_NAMESPACE || 'backend',
 };
 
 async function kubeRequest(path, signal) {
@@ -215,8 +216,8 @@ function createRoutes(cfg = config, get = kubeGet, endpointWatch) {
     }).finally(() => { inflight = undefined; });
     return inflight;
   }
-  async function endpoints(service) {
-    const list = await get(endpointSlicesPath(cfg.namespace, 'kubernetes.io/service-name=' + service));
+  async function endpoints(service, namespace = cfg.namespace) {
+    const list = await get(endpointSlicesPath(namespace, 'kubernetes.io/service-name=' + service));
     return readyPodNames(list.items);
   }
   return {
@@ -231,6 +232,7 @@ function createRoutes(cfg = config, get = kubeGet, endpointWatch) {
       const side = selectService(await weights(), token);
       return claim(cfg[side]);
     },
+    userservicePods: () => endpoints('userservice', cfg.backendNamespace),
     async admissionTargets() {
       const w = await weights();
       return Promise.all(Object.entries(w).filter(([, weight]) => weight > 0).map(async ([side, weight]) => ({

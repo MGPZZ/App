@@ -5,20 +5,23 @@ const http = require('node:http');
 const { createClient, createStore, positive } = require('./valkey');
 const { createRoutes } = require('./kubernetes');
 
-function createWorker(routes, store, ttl, now = Date.now) {
+// usersPerPod: how many visitors one ready pod of each service can hold at once.
+function createWorker(routes, store, ttl, usersPerPod, now = Date.now) {
   let readyUntil = 0;
   return {
     ready: () => now() < readyUntil,
     async refresh() {
       const started = now();
       try {
-        const targets = await routes.admissionTargets();
+        const [targets, userservicePods] = await Promise.all([routes.admissionTargets(), routes.userservicePods()]);
         const open = targets.length > 0 && targets.every(target => target.pods.length > 0);
-        await store.admit(open);
+        const frontendPods = new Set(targets.flatMap(target => target.pods));
+        await store.admit(open ? Math.min(frontendPods.size * usersPerPod.frontend,
+          userservicePods.length * usersPerPod.userservice) : 0);
         readyUntil = started + ttl;
       } catch (error) {
         readyUntil = 0;
-        await store.admit(false);
+        await store.admit(0);
         throw error;
       }
     },
@@ -67,7 +70,10 @@ async function main() {
   const client = createClient();
   const store = createStore(client, { admissionOpenTtl: ttl });
   const routes = createRoutes();
-  const worker = createWorker(routes, store, ttl);
+  const worker = createWorker(routes, store, ttl, {
+    frontend: positive('ADMISSION_USERS_PER_FRONTEND_POD', 100),
+    userservice: positive('ADMISSION_USERS_PER_USERSERVICE_POD', 40),
+  });
   let running = true;
   let closed;
   const server = http.createServer(createHttpHandler(() => running && worker.ready(), backend));
@@ -79,7 +85,7 @@ async function main() {
   server.listen(port);
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
-  // One AIMD admission round per interval.
+  // One admission round per interval.
   while (running) {
     try {
       await worker.refresh();

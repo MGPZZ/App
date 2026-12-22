@@ -8,9 +8,10 @@ const { cookieName, cookieTicket, returnPath, send, fail, ticketClient } = requi
 const admitted = state => state === 'active' || state === 'reserved';
 
 // Pause new admissions only while at least slowPercent of the responses in the last windowMs were slow,
-// so a single slow page no longer closes the gate. A request still running at slowResponseMs counts as slow.
+// so slow logins alone do not close the gate; it is a brake for when most of the bank stalls.
+// A request still running at slowResponseMs counts as slow.
 function createResponseDelayTracker(pauseAdmissions, slowResponseMs, recoveryMs,
-  { windowMs = 10000, minSamples = 20, slowPercent = 10, now = Date.now } = {}) {
+  { windowMs = 10000, minSamples = 20, slowPercent = 50, now = Date.now } = {}) {
   const renewalMs = Math.max(1, Math.min(1000, Math.floor(recoveryMs / 3)));
   const samples = [];
   let slowSamples = 0;
@@ -146,7 +147,8 @@ function createAdmissionGateway({ tickets, routes, trackResponse, settings = {} 
       }
 
       let token = cookieTicket(req.headers.cookie);
-      let snapshot = token ? await tickets('touch', token) : { state: 'missing' };
+      const op = req.method === 'POST' && url.pathname === '/logout' ? 'leave' : 'touch';
+      let snapshot = token ? await tickets(op, token) : { state: 'missing' };
       if (snapshot.state === 'missing') {
         snapshot = await tickets('issue');
         if (snapshot.ticket) {

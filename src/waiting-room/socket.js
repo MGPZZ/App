@@ -10,8 +10,13 @@ function createSocketServer(tickets, subscriber, store) {
   const { Server } = require('socket.io');
   const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/metrics') {
-      return send(res, 200, '# TYPE waiting_room_socket_connections gauge\nwaiting_room_socket_connections ' + io.of('/').sockets.size + '\n',
-        'text/plain; version=0.0.4; charset=utf-8');
+      let metrics = '# TYPE waiting_room_socket_connections gauge\nwaiting_room_socket_connections ' + io.of('/').sockets.size + '\n';
+      try {
+        // Every replica reports the same shared count, so queries must take max, not sum, across pods.
+        const users = Object.entries(await store.users()).map(([state, count]) => `waiting_room_users{state="${state}"} ${count}\n`);
+        metrics += '# TYPE waiting_room_users gauge\n' + users.join('');
+      } catch { /* Without Valkey only the shared count is missing. */ }
+      return send(res, 200, metrics, 'text/plain; version=0.0.4; charset=utf-8');
     }
     if (req.method === 'GET' && req.url === '/ready') {
       try {

@@ -25,10 +25,9 @@ function createClient(settings = {}) {
 
 // All state transitions use the primary's clock and one Cluster hash slot.
 const transition = `
-local queue, heartbeats, reserved, active, sequence, admissionOpen, channel, processed, slow, admitLimit, admitCut, admitRound = unpack(KEYS)
+local queue, heartbeats, reserved, active, sequence, admissionOpen, channel, processed, slow, leaving = unpack(KEYS)
 local op, token = ARGV[1], ARGV[2]
 local reserveMs, activeMs, queueMs = tonumber(ARGV[3]), tonumber(ARGV[4]), tonumber(ARGV[5])
-local aimdInitial, aimdMax, aimdStep = tonumber(ARGV[8]), tonumber(ARGV[9]), tonumber(ARGV[10])
 local clock = redis.call('TIME')
 local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
 local function keepQueue()
@@ -37,7 +36,7 @@ local function keepQueue()
 end
 if op == 'heartbeat' then
   local renew, stale = {}, {}
-  for i = 11, #ARGV do
+  for i = 8, #ARGV do
     local id = ARGV[i]
     if tonumber(redis.call('ZSCORE', heartbeats, id) or 0) > now then
       renew[#renew + 1] = now + queueMs
@@ -63,52 +62,50 @@ local function trim(key)
 end
 trim(active)
 trim(reserved)
+trim(leaving)
 for _, expired in ipairs(redis.call('ZRANGEBYSCORE', heartbeats, '-inf', now, 'LIMIT', 0, 256)) do
   redis.call('ZREM', queue, expired)
   redis.call('ZREM', heartbeats, expired)
 end
+-- admissionOpen holds how many people the ready pods can serve at once.
+local function freePlaces()
+  return tonumber(redis.call('GET', admissionOpen) or 0) - redis.call('ZCARD', active) - redis.call('ZCARD', reserved)
+end
 local function canAdmit()
-  return redis.call('EXISTS', admissionOpen) == 1 and redis.call('EXISTS', slow) == 0
+  return freePlaces() > 0 and redis.call('EXISTS', slow) == 0
 end
 local function addLease(key, id, ttl)
   redis.call('ZADD', key, now + ttl, id)
   redis.call('PEXPIRE', key, ttl * 2)
 end
 if op == 'admit' then
-  if token == '1' then
-    redis.call('SET', admissionOpen, 1, 'PX', ARGV[6])
+  if tonumber(token) > 0 then
+    redis.call('SET', admissionOpen, token, 'PX', ARGV[6])
   else
     redis.call('DEL', admissionOpen)
   end
 end
--- AIMD admission: each round admits at most floor(limit) tickets. A fully used round grows the limit by
--- aimdStep; while the gateway reports a slow frontend, admission stops and the limit halves every 5s.
+-- Fill the free places: people already inside never exceed the capacity of the ready pods.
 if op == 'admit' then
-  -- Every queue-worker replica calls admit; only one round may run per interval or the limit grows per replica.
-  if not redis.call('SET', admitRound, 1, 'PX', 1900, 'NX') then return 0 end
-  local limit = tonumber(redis.call('GET', admitLimit) or aimdInitial)
-  if redis.call('EXISTS', slow) == 1 then
-    if redis.call('SET', admitCut, 1, 'PX', 5000, 'NX') then limit = math.max(1, limit / 2) end
-  elseif redis.call('EXISTS', admissionOpen) == 1 then
-    local budget = math.min(256, math.floor(limit))
-    local admitted = 0
+  local budget = canAdmit() and math.min(256, freePlaces()) or 0
+  if budget > 0 then
     for _, id in ipairs(redis.call('ZRANGE', queue, 0, budget - 1)) do
       local expiry = tonumber(redis.call('ZSCORE', heartbeats, id) or 0)
       redis.call('ZREM', queue, id)
       redis.call('ZREM', heartbeats, id)
       if expiry > now then
-        admitted = admitted + 1
         addLease(reserved, id, reserveMs)
         redis.call('PUBLISH', channel, id .. ':' .. now)
       end
     end
-    if admitted >= budget then limit = math.min(aimdMax, limit + aimdStep) end
   end
-  redis.call('SET', admitLimit, tostring(limit), 'PX', activeMs * 5)
   local progress = tostring(processedNumber())
   if redis.call('GET', processed) ~= progress then redis.call('SET', processed, progress) end
   return 0
 end
+-- A logged-out visitor frees the place now but can still load the page the logout redirects to.
+if op == 'leave' and redis.call('ZREM', active, token) == 1 then addLease(leaving, token, 10000) end
+if redis.call('ZSCORE', leaving, token) then return {'active',0,now} end
 if redis.call('ZSCORE', active, token) then
   if op == 'touch' then addLease(active, token, activeMs) end
   return {'active',0,now}
@@ -152,16 +149,13 @@ return {'queued',length+1,now}
 function createStore(client, settings = {}) {
   const prefix = (settings.prefix || '') + '{waiting-room}:';
   const keys = ['queue','heartbeats','reserved','active','sequence','admission-open','admissions','processed','slow',
-    'admit-limit','admit-cut','admit-round'].map(k => prefix + k);
+    'leaving'].map(k => prefix + k);
   const args = [
     settings.reservedTtl ?? positive('RESERVED_TTL_MS', 45000),
     settings.activeTtl ?? positive('ACTIVE_TTL_MS', 120000),
     settings.queueTtl ?? positive('QUEUE_TTL_MS', 90000),
     settings.admissionOpenTtl ?? positive('ADMISSION_OPEN_TTL_MS', 15000),
     settings.maxQueue ?? positive('MAX_QUEUE_LENGTH', 100000),
-    settings.initialLimit ?? positive('ADMISSION_INITIAL_LIMIT', 10),
-    settings.maxLimit ?? positive('ADMISSION_MAX_LIMIT', 200),
-    settings.limitStep ?? positive('ADMISSION_LIMIT_STEP', 5),
   ];
   client.defineCommand('waitingTransition', { numberOfKeys: keys.length, lua: transition });
   const run = (op, value, ...tickets) => client.waitingTransition(...keys, op, value, ...args, ...tickets);
@@ -172,8 +166,13 @@ function createStore(client, settings = {}) {
   }
   return {
     issue: token => ticket('issue', token), touch: token => ticket('touch', token),
-    status: token => ticket('status', token),
-    admit: open => run('admit', open ? '1' : '0'),
+    status: token => ticket('status', token), leave: token => ticket('leave', token),
+    admit: capacity => run('admit', String(capacity)),
+    users: async () => {
+      const states = ['queue', 'reserved', 'active'];
+      const counts = await Promise.all(states.map(state => client.zcard(prefix + state)));
+      return Object.fromEntries(states.map((state, i) => [state, counts[i]]));
+    },
     pauseAdmissions: recoveryMs => client.set(prefix + 'slow', '1', 'PX', recoveryMs),
     heartbeat: tokens => run('heartbeat', '', ...tokens),
     queueProgress: async () => Number(await client.get(prefix + 'processed')),
