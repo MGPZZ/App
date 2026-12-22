@@ -46,4 +46,6 @@ COPY . .
 RUN find . -type f -name '*' -exec chmod a+r '{}' ';'
 
 # Start server using gunicorn
-CMD exec gunicorn -b :$PORT --threads 4 --log-config logging.conf --log-level=$LOG_LEVEL "frontend:create_app()"
+# Command-line flags override GUNICORN_CMD_ARGS, so the default lives here for the chart to replace.
+ENV GUNICORN_CMD_ARGS="--threads 4"
+CMD exec gunicorn -b :$PORT --log-config logging.conf --log-level=$LOG_LEVEL "frontend:create_app()"

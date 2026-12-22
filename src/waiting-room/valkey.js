@@ -25,7 +25,7 @@ function createClient(settings = {}) {
 
 // All state transitions use the primary's clock and one Cluster hash slot.
 const transition = `
-local queue, heartbeats, reserved, active, sequence, admissionOpen, channel, processed, slow, admitLimit, admitCut = unpack(KEYS)
+local queue, heartbeats, reserved, active, sequence, admissionOpen, channel, processed, slow, admitLimit, admitCut, admitRound = unpack(KEYS)
 local op, token = ARGV[1], ARGV[2]
 local reserveMs, activeMs, queueMs = tonumber(ARGV[3]), tonumber(ARGV[4]), tonumber(ARGV[5])
 local aimdInitial, aimdMax, aimdStep = tonumber(ARGV[8]), tonumber(ARGV[9]), tonumber(ARGV[10])
@@ -84,6 +84,8 @@ end
 -- AIMD admission: each round admits at most floor(limit) tickets. A fully used round grows the limit by
 -- aimdStep; while the gateway reports a slow frontend, admission stops and the limit halves every 5s.
 if op == 'admit' then
+  -- Every queue-worker replica calls admit; only one round may run per interval or the limit grows per replica.
+  if not redis.call('SET', admitRound, 1, 'PX', 1900, 'NX') then return 0 end
   local limit = tonumber(redis.call('GET', admitLimit) or aimdInitial)
   if redis.call('EXISTS', slow) == 1 then
     if redis.call('SET', admitCut, 1, 'PX', 5000, 'NX') then limit = math.max(1, limit / 2) end
@@ -150,7 +152,7 @@ return {'queued',length+1,now}
 function createStore(client, settings = {}) {
   const prefix = (settings.prefix || '') + '{waiting-room}:';
   const keys = ['queue','heartbeats','reserved','active','sequence','admission-open','admissions','processed','slow',
-    'admit-limit','admit-cut'].map(k => prefix + k);
+    'admit-limit','admit-cut','admit-round'].map(k => prefix + k);
   const args = [
     settings.reservedTtl ?? positive('RESERVED_TTL_MS', 45000),
     settings.activeTtl ?? positive('ACTIVE_TTL_MS', 120000),

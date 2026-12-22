@@ -2,6 +2,7 @@
 
 import os
 import re
+import socket as sockets
 from contextlib import contextmanager
 from time import monotonic
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
@@ -214,7 +215,19 @@ class WaitingRoom:
             return snapshot['state']
         finally:
             if socket.connected:
-                socket.disconnect()
+                self._close(socket)
+
+    @staticmethod
+    def _close(socket):
+        # Client.disconnect() closes the TLS socket while the read loop still uses it; under gevent that breaks
+        # whichever connection reuses the file descriptor. End the read loop first, then close.
+        websocket = socket.eio.ws
+        try:
+            websocket.sock.shutdown(sockets.SHUT_RDWR)
+        except (AttributeError, OSError):
+            pass  # Already closed by the server.
+        socket.wait()
+        websocket.shutdown()
 
     @staticmethod
     def _poll_delay(snapshot, connected):

@@ -95,7 +95,8 @@ def create_app():
             # Create password hash with salt
             app.logger.debug("Creating password hash.")
             password = req['password']
-            salt = bcrypt.gensalt()
+            # 10 rounds (OWASP minimum) cost ~77ms of CPU per login instead of ~307ms at the default 12.
+            salt = bcrypt.gensalt(rounds=10)
             passhash = bcrypt.hashpw(password.encode('utf-8'), salt)
 
             accountid = users_db.generate_accountid()

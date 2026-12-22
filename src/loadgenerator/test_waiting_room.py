@@ -107,4 +107,5 @@ class WaitingRoomTests(unittest.TestCase):
         self.assertEqual(websocket.connect.call_args.args, (self.origin,))
         self.assertEqual(websocket.connect.call_args.kwargs['headers']['Cookie'], 'wr_ticket=' + 'a' * 43)
         self.assertEqual(websocket.connect.call_args.kwargs['transports'], ['websocket'])
-        websocket.disconnect.assert_called_once()
+        self.assertEqual([name for name, *_ in websocket.mock_calls if name in (
+            'eio.ws.sock.shutdown', 'wait', 'eio.ws.shutdown')], ['eio.ws.sock.shutdown', 'wait', 'eio.ws.shutdown'])
