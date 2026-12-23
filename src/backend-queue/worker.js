@@ -89,23 +89,15 @@ async function serve(req, res, state, handle) {
   }
 }
 
-async function cleanup(action, target, id, ...args) {
-  try { await action(target, id, ...args); }
+async function cleanup(action, target, id) {
+  try { await action(target, id); }
   catch { /* Leases recover after a Valkey outage. */ }
 }
 
 async function dispatchClaim(result, res, target, id, signal, queue, dispatch) {
-  let ok;
-  if (!signal.aborted && !res.writableEnded && !res.destroyed) {
-    try {
-      ok = await dispatch(result.payload, res, target, signal) < 500;
-    } catch (error) {
-      // A failed transport cannot prove a mutation has stopped. Leave its lease to expire.
-      await cleanup(queue.fail, target, id);
-      throw error;
-    }
-  }
-  await cleanup(queue.release, target, id, ok);
+  // A failed transport cannot prove a mutation has stopped: it throws past the release and its lease expires.
+  if (!signal.aborted && !res.writableEnded && !res.destroyed) await dispatch(result.payload, res, target, signal);
+  await cleanup(queue.release, target, id);
 }
 
 function createHandler(target, queue, state, workerOrigin, dispatch = forward) {

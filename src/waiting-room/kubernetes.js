@@ -94,8 +94,9 @@ function endpointSlicesPath(namespace, selector) {
     + new URLSearchParams({ labelSelector: selector });
 }
 
+const serviceLabel = 'kubernetes.io/service-name';
+
 function createEndpointWatch(cfg = config, get = kubeGet, watch = kubeWatch) {
-  const serviceLabel = 'kubernetes.io/service-name';
   const services = new Set(cfg.services || [cfg.stable, cfg.canary]);
   const path = endpointSlicesPath(cfg.namespace, serviceLabel + ' in (' + [...services].join(',') + ')');
   let slices = new Map();
@@ -216,8 +217,8 @@ function createRoutes(cfg = config, get = kubeGet, endpointWatch) {
     }).finally(() => { inflight = undefined; });
     return inflight;
   }
-  async function endpoints(service, namespace = cfg.namespace) {
-    const list = await get(endpointSlicesPath(namespace, 'kubernetes.io/service-name=' + service));
+  async function endpoints(service) {
+    const list = await get(endpointSlicesPath(cfg.namespace, serviceLabel + '=' + service));
     return readyPodNames(list.items);
   }
   return {
@@ -232,7 +233,12 @@ function createRoutes(cfg = config, get = kubeGet, endpointWatch) {
       const side = selectService(await weights(), token);
       return claim(cfg[side]);
     },
-    userservicePods: () => endpoints('userservice', cfg.backendNamespace),
+    async readyBackendPods(services) {
+      const { items } = await get(endpointSlicesPath(cfg.backendNamespace, serviceLabel + ' in (' + services.join(',') + ')'));
+      return Object.fromEntries(services.map(service => [
+        service, readyPodNames(items.filter(slice => slice.metadata.labels[serviceLabel] === service)).length,
+      ]));
+    },
     async admissionTargets() {
       const w = await weights();
       return Promise.all(Object.entries(w).filter(([, weight]) => weight > 0).map(async ([side, weight]) => ({

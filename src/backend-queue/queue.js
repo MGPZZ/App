@@ -2,7 +2,7 @@
 // request leases, including requests arriving on different pods.
 const QUEUE_OWNER_LEASE_MS = 15000;
 const script = `
-local fifo, deadlines, running, sequence, payload, limitKey, cutKey = unpack(KEYS)
+local fifo, deadlines, running, sequence, payload, limitKey = unpack(KEYS)
 local action, id = ARGV[1], ARGV[2]
 local function removeWaiting()
   redis.call('ZREM', fifo, id)
@@ -10,38 +10,21 @@ local function removeWaiting()
   return redis.call('DEL', payload)
 end
 if action == 'cancel' then return removeWaiting() end
+if action == 'release' then return redis.call('ZREM', running, id) end
 local clock = redis.call('TIME')
 local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
-local slowResponseMs, leaseMs = tonumber(ARGV[3]), tonumber(ARGV[4])
-local activeMs, ownerLeaseMs = tonumber(ARGV[6]), tonumber(ARGV[7])
-local initialLimit, minLimit, maxLimit = tonumber(ARGV[8]), tonumber(ARGV[9]), tonumber(ARGV[10])
-local limit = tonumber(redis.call('GET', limitKey) or initialLimit)
--- AIMD: fast successes add 1/limit (about +1 per full round), slow or failed
--- responses halve it at most once per slowResponseMs. Idle services reset after leaseMs.
-local function adjust(ok, elapsed)
-  if ok and elapsed < slowResponseMs then
-    limit = math.min(maxLimit, limit + 1 / limit)
-  elseif redis.call('SET', cutKey, 1, 'PX', slowResponseMs, 'NX') then
-    limit = math.max(minLimit, limit / 2)
-  end
-  redis.call('SET', limitKey, tostring(limit), 'PX', leaseMs)
-end
-if action == 'release' then
-  local score = tonumber(redis.call('ZSCORE', running, id))
-  redis.call('ZREM', running, id)
-  if score and ARGV[5] ~= '' then adjust(ARGV[5] == '1', now - (score - leaseMs)) end
-  return 1
-end
--- A failed transport keeps its lease: the upstream may still be executing it.
-if action == 'fail' then adjust(false, 0) return 1 end
+local data, leaseMs = ARGV[3], tonumber(ARGV[4])
+local activeMs, ownerLeaseMs = tonumber(ARGV[5]), tonumber(ARGV[6])
+-- setLimit keeps this at ready pods x requestsPerPod; until its first write, assume one pod.
+local limit = tonumber(redis.call('GET', limitKey) or ARGV[7])
 redis.call('ZREMRANGEBYSCORE', running, '-inf', now)
 -- Lease scores are dispatch time plus leaseMs. Only requests still inside the
 -- proxy's request deadline count as in flight.
 local inFlight = redis.call('ZCOUNT', running, '(' .. (now + leaseMs - activeMs), '+inf')
 if action == 'stats' then
-  return {redis.call('ZCOUNT', deadlines, '(' .. now, '+inf'), inFlight, math.floor(limit)}
+  return {redis.call('ZCOUNT', deadlines, '(' .. now, '+inf'), inFlight, limit}
 end
-local free = math.floor(limit) - inFlight
+local free = limit - inFlight
 local expired = redis.call('ZRANGEBYSCORE', deadlines, '-inf', now, 'LIMIT', 0, 128)
 if #expired > 0 then
   redis.call('ZREM', fifo, unpack(expired))
@@ -63,11 +46,11 @@ if action == 'enqueue' then
   if redis.call('ZSCORE', fifo, id) then return 'wait' end
   if not head and free > 0 then
     grant()
-    return {'run', ARGV[5]}
+    return {'run', data}
   end
   if not head then redis.call('DEL', sequence) end
   redis.call('ZADD', fifo, redis.call('INCR', sequence), id)
-  redis.call('SET', payload, ARGV[5], 'PX', ownerLeaseMs)
+  redis.call('SET', payload, data, 'PX', ownerLeaseMs)
   renewOwnerLease()
   return 'wait'
 end
@@ -80,7 +63,7 @@ end
 -- Waiters take free slots in FIFO order, several at once when the limit allows.
 local rank = redis.call('ZRANK', fifo, id)
 if not rank or rank >= free then return 'wait' end
-local data = redis.call('GET', payload)
+data = redis.call('GET', payload)
 removeWaiting()
 if not data then return 'expired' end
 grant()
@@ -90,12 +73,12 @@ return {'run', data}
 function createQueue(redis) {
   function run(action, target, id = '', data = '') {
     const prefix = '{backend:' + target.name + '}:';
-    const keys = ['fifo', 'deadlines', 'running', 'sequence', 'payload:' + id, 'limit', 'cut'].map(key => prefix + key);
+    const keys = ['fifo', 'deadlines', 'running', 'sequence', 'payload:' + id, 'limit'].map(key => prefix + key);
     // A lost reply can leave an upstream mutation executing after our timeout.
     const activeMs = target.requestMs;
     const leaseMs = activeMs + 30000;
-    return redis.eval(script, keys.length, ...keys, action, id, target.slowResponseMs, leaseMs, data,
-      activeMs, QUEUE_OWNER_LEASE_MS, target.initialLimit, target.minLimit, target.maxLimit);
+    return redis.eval(script, keys.length, ...keys, action, id, data, leaseMs,
+      activeMs, QUEUE_OWNER_LEASE_MS, target.requestsPerPod);
   }
   async function dispatch(action, target, id, data) {
     const result = await run(action, target, id, data);
@@ -104,10 +87,9 @@ function createQueue(redis) {
   return {
     enqueue: (target, id, data) => dispatch('enqueue', target, id, JSON.stringify(data)),
     claim: (target, id) => dispatch('claim', target, id),
-    // ok: true for a finished response under 500, false for 5xx, undefined when never dispatched.
-    release: (target, id, ok) => run('release', target, id, ok === undefined ? '' : ok ? '1' : '0'),
-    fail: (target, id) => run('fail', target, id),
+    release: (target, id) => run('release', target, id),
     cancel: (target, id) => run('cancel', target, id),
+    setLimit: (target, readyPods) => redis.set('{backend:' + target.name + '}:limit', readyPods * target.requestsPerPod),
     stats: async target => {
       const [waiting, inFlight, limit] = await run('stats', target);
       return { waiting, inFlight, limit };

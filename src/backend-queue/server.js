@@ -30,12 +30,8 @@ function settings(env = process.env) {
     if (ports.has(targetPort)) throw Error('Duplicate listener port ' + targetPort);
     ports.add(targetPort);
     const requestMs = integer(config.requestMs, 'requestMs');
-    const minLimit = integer(config.minLimit ?? 1, 'minLimit');
-    const maxLimit = integer(config.maxLimit ?? 200, 'maxLimit', minLimit);
     return { name, port: targetPort, url: serviceOrigin(config.url),
-      slowResponseMs: integer(config.slowResponseMs ?? Math.min(1500, requestMs), 'slowResponseMs', 1, requestMs),
-      initialLimit: integer(config.initialLimit ?? 10, 'initialLimit', minLimit, maxLimit),
-      minLimit, maxLimit,
+      requestsPerPod: integer(config.requestsPerPod, 'requestsPerPod'),
       maxWaitMs: integer(config.maxWaitMs ?? 1500, 'maxWaitMs'),
       requestMs };
   });

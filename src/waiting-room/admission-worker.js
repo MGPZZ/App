@@ -6,18 +6,20 @@ const { createClient, createStore, positive } = require('./valkey');
 const { createRoutes } = require('./kubernetes');
 
 // usersPerPod: how many visitors one ready pod of each service can hold at once.
-function createWorker(routes, store, ttl, usersPerPod, now = Date.now) {
+function createWorker(routes, store, ttl, usersPerPod, backend, now = Date.now) {
+  const services = backend?.services ?? ['userservice'];
   let readyUntil = 0;
   return {
     ready: () => now() < readyUntil,
     async refresh() {
       const started = now();
       try {
-        const [targets, userservicePods] = await Promise.all([routes.admissionTargets(), routes.userservicePods()]);
+        const [targets, backendPods] = await Promise.all([routes.admissionTargets(), routes.readyBackendPods(services)]);
         const open = targets.length > 0 && targets.every(target => target.pods.length > 0);
         const frontendPods = new Set(targets.flatMap(target => target.pods));
         await store.admit(open ? Math.min(frontendPods.size * usersPerPod.frontend,
-          userservicePods.length * usersPerPod.userservice) : 0);
+          backendPods.userservice * usersPerPod.userservice) : 0);
+        await backend?.setLimits(backendPods);
         readyUntil = started + ttl;
       } catch (error) {
         readyUntil = 0;
@@ -36,9 +38,14 @@ function createBackendWork(env = process.env) {
   const { createWorkerHandler } = require('../backend-queue/worker');
   const config = settings({ ...env, BACKEND_QUEUE_MODE: 'worker' });
   const redis = connect(env);
+  const queue = createQueue(redis);
   const state = { open: 0, draining: false };
   return {
-    handle: createWorkerHandler(config.targets, createQueue(redis), state, undefined, config.routerOrigin),
+    services: config.targets.map(target => target.name),
+    // A failed write keeps the previous limits and must not close the admission gate.
+    setLimits: readyPods => Promise.all(config.targets.map(target => queue.setLimit(target, readyPods[target.name])))
+      .catch(error => console.error('Backend limit update failed', error.message)),
+    handle: createWorkerHandler(config.targets, queue, state, undefined, config.routerOrigin),
     ready: () => Promise.all(config.targets.map(target => redis.exists('{backend:' + target.name + '}:running'))),
     drain() { state.draining = true; },
     disconnect: () => redis.disconnect(),
@@ -73,7 +80,7 @@ async function main() {
   const worker = createWorker(routes, store, ttl, {
     frontend: positive('ADMISSION_USERS_PER_FRONTEND_POD', 100),
     userservice: positive('ADMISSION_USERS_PER_USERSERVICE_POD', 40),
-  });
+  }, backend);
   let running = true;
   let closed;
   const server = http.createServer(createHttpHandler(() => running && worker.ready(), backend));

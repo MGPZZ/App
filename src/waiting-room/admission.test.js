@@ -56,12 +56,15 @@ test('a stalled bank pauses admission', () => withStore(async store => {
 test('capacity follows the scarcer service and closes without a ready frontend', async () => {
   const seen = [];
   let targets = [{ pods: ['f1', 'f2'] }, { pods: ['f2', 'f3'] }];
-  const routes = { admissionTargets: async () => targets, userservicePods: async () => ['u1', 'u2'] };
-  const worker = createWorker(routes, { admit: async capacity => seen.push(capacity) }, 1000, { frontend: 100, userservice: 40 });
+  const routes = { admissionTargets: async () => targets, readyBackendPods: async () => ({ userservice: 2, contacts: 3 }) };
+  const limits = [];
+  const backend = { services: ['userservice', 'contacts'], setLimits: async pods => limits.push(pods) };
+  const worker = createWorker(routes, { admit: async capacity => seen.push(capacity) }, 1000, { frontend: 100, userservice: 40 }, backend);
   await worker.refresh();
   targets = [{ pods: ['f1'] }, { pods: [] }];
   await worker.refresh();
   assert.deepEqual(seen, [80, 0]);
+  assert.deepEqual(limits, Array(2).fill({ userservice: 2, contacts: 3 }));
 });
 
 test('only a logout request leaves', async () => {
