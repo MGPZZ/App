@@ -149,7 +149,7 @@ function createWorkerHandler(targets, queue, state, dispatch = forward, routerOr
           return;
         }
         if (result.state !== 'wait') throw failure(503);
-        await sleep(120 + Math.floor(Math.random() * 80), undefined, { signal });
+        await sleep(20 + Math.floor(Math.random() * 20), undefined, { signal });
       }
     } finally {
       if (!claimed) await cleanup(queue.cancel, target, id);

@@ -14,8 +14,18 @@
 
 """API calls"""
 
-from requests import get
+from http.cookiejar import DefaultCookiePolicy
+
+from requests import Session
+from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
+
+# Shared by all threads: a new connection per call floods cluster DNS with lookups.
+# pool_maxsize matches the 16 gunicorn threads set in the GitOps chart.
+session = Session()
+session.mount('http://', HTTPAdapter(pool_maxsize=16))
+# Never store cookies: one user's cookie must not reach another user's request.
+session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
 
 
 class ApiRequest:
@@ -42,9 +52,9 @@ class ApiCall:
         response = None
 
         try:
-            response = get(url=self.api_request.url,
-                           headers=self.api_request.headers,
-                           timeout=self.api_request.timeout)
+            response = session.get(url=self.api_request.url,
+                                   headers=self.api_request.headers,
+                                   timeout=self.api_request.timeout)
         except (RequestException, ValueError) as err:
             self.logger.error('Error getting %s: %s',
                               self.display_name, str(err))

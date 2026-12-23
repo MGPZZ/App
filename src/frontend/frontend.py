@@ -44,7 +44,7 @@ from opentelemetry.instrumentation.requests import RequestsInstrumentor
 from opentelemetry.instrumentation.jinja2 import Jinja2Instrumentor
 
 # Local imports
-from api_call import ApiCall, ApiRequest
+from api_call import ApiCall, ApiRequest, session
 from traced_thread_pool_executor import TracedThreadPoolExecutor
 
 # Local constants
@@ -331,10 +331,10 @@ def create_app():
         token = request.cookies.get(app.config['TOKEN_NAME'])
         hed = {'Authorization': 'Bearer ' + token,
                'content-type': 'application/json'}
-        resp = requests.post(url=app.config["TRANSACTIONS_URI"],
-                             data=jsonify(transaction_data).data,
-                             headers=hed,
-                             timeout=app.config['BACKEND_TIMEOUT'])
+        resp = session.post(url=app.config["TRANSACTIONS_URI"],
+                            data=jsonify(transaction_data).data,
+                            headers=hed,
+                            timeout=app.config['BACKEND_TIMEOUT'])
         try:
             resp.raise_for_status()  # Raise on HTTP Status code 4XX or 5XX
         except requests.exceptions.HTTPError as http_request_err:
@@ -361,10 +361,10 @@ def create_app():
         }
         token_data = decode_token(token)
         url = '{}/{}'.format(app.config["CONTACTS_URI"], token_data['user'])
-        resp = requests.post(url=url,
-                             data=jsonify(contact_data).data,
-                             headers=hed,
-                             timeout=app.config['BACKEND_TIMEOUT'])
+        resp = session.post(url=url,
+                            data=jsonify(contact_data).data,
+                            headers=hed,
+                            timeout=app.config['BACKEND_TIMEOUT'])
         try:
             resp.raise_for_status()  # Raise on HTTP Status code 4XX or 5XX
         except requests.exceptions.HTTPError as http_request_err:
@@ -442,9 +442,9 @@ def create_app():
     def _login_helper(username, password, request_args):
         try:
             app.logger.debug('Logging in.')
-            req = requests.get(url=app.config["LOGIN_URI"],
-                               params={'username': username, 'password': password},
-                               timeout=app.config['BACKEND_TIMEOUT']*2)
+            req = session.get(url=app.config["LOGIN_URI"],
+                              params={'username': username, 'password': password},
+                              timeout=app.config['BACKEND_TIMEOUT']*2)
             req.raise_for_status()  # Raise on HTTP Status code 4XX or 5XX
 
             # login success
@@ -584,9 +584,9 @@ def create_app():
         try:
             # create user
             app.logger.debug('Creating new user.')
-            resp = requests.post(url=app.config["USERSERVICE_URI"],
-                                 data=request.form,
-                                 timeout=app.config['BACKEND_TIMEOUT'])
+            resp = session.post(url=app.config["USERSERVICE_URI"],
+                                data=request.form,
+                                timeout=app.config['BACKEND_TIMEOUT'])
             if resp.status_code == 201:
                 # user created. Attempt login
                 app.logger.info('New user created.')
