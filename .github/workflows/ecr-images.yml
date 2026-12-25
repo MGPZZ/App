@@ -7,58 +7,196 @@ on:
       - "src/**"
       - ".github/workflows/ecr-images.yml"
   workflow_dispatch:
+    inputs:
+      service:
+        description: "빌드할 서비스 선택 (all 또는 개별 이미지 이름)"
+        type: choice
+        default: all
+        options:
+          - all
+          - frontend_ecr
+          - loadgen_ecr
+          - userservice_ecr
+          - contacts_ecr
+          - balancereader_ecr
+          - ledgerwriter_ecr
+          - transactionhistory_ecr
+          - krr-analyzer
+          - nat-controller
+          - waiting-room-frontend
+          - waiting-room-admission-gateway
+          - waiting-room-ticket-api
+          - waiting-room-admission-worker
+          - waiting-room-socket
+          - backend-queue
+      target_env:
+        description: "푸시할 AWS 환경 선택 (all이면 두 계정 ECR 모두 푸시)"
+        type: choice
+        default: all
+        options:
+          - all
+          - sunggyu
+          - minki
 
 permissions:
   id-token: write
   contents: read
 
 jobs:
-  build:
+  detect-changes:
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_changes: ${{ steps.set-matrix.outputs.has_changes }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed services
+        if: github.event_name != 'workflow_dispatch'
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            frontend_ecr:
+              - 'src/frontend/**'
+            loadgen_ecr:
+              - 'src/loadgenerator/**'
+            userservice_ecr:
+              - 'src/accounts/userservice/**'
+            contacts_ecr:
+              - 'src/accounts/contacts/**'
+            balancereader_ecr:
+              - 'src/ledger/balancereader/**'
+            ledgerwriter_ecr:
+              - 'src/ledger/ledgerwriter/**'
+            transactionhistory_ecr:
+              - 'src/ledger/transactionhistory/**'
+            krr-analyzer:
+              - 'src/components/finops/**'
+            nat-controller:
+              - 'src/nat-controller/**'
+            waiting-room-frontend:
+              - 'src/waiting-room/Dockerfile'
+              - 'src/waiting-room/package*.json'
+              - 'src/waiting-room/frontend.js'
+              - 'src/waiting-room/http.js'
+              - 'src/waiting-room/valkey.js'
+              - 'src/waiting-room/public/**'
+            waiting-room-admission-gateway:
+              - 'src/waiting-room/Dockerfile'
+              - 'src/waiting-room/package*.json'
+              - 'src/waiting-room/admission-gateway.js'
+              - 'src/waiting-room/http.js'
+              - 'src/waiting-room/kubernetes.js'
+              - 'src/waiting-room/valkey.js'
+            waiting-room-ticket-api:
+              - 'src/waiting-room/Dockerfile'
+              - 'src/waiting-room/package*.json'
+              - 'src/waiting-room/ticket-api.js'
+              - 'src/waiting-room/http.js'
+              - 'src/waiting-room/valkey.js'
+            waiting-room-admission-worker:
+              - 'src/waiting-room/Dockerfile'
+              - 'src/waiting-room/package*.json'
+              - 'src/waiting-room/admission-worker.js'
+              - 'src/waiting-room/kubernetes.js'
+              - 'src/waiting-room/valkey.js'
+              - 'src/backend-queue/**'
+            waiting-room-socket:
+              - 'src/waiting-room/Dockerfile'
+              - 'src/waiting-room/package*.json'
+              - 'src/waiting-room/socket.js'
+              - 'src/waiting-room/http.js'
+              - 'src/waiting-room/valkey.js'
+            backend-queue:
+              - 'src/backend-queue/**'
+
+      - name: Build target matrix
+        id: set-matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SELECTED_SERVICE: ${{ inputs.service }}
+          SELECTED_ENV: ${{ inputs.target_env }}
+          CHANGED_JSON: ${{ steps.filter.outputs.changes || '[]' }}
+        run: |
+          set -euo pipefail
+
+          CATALOG='[
+            {"context":"src/frontend","image":"frontend_ecr"},
+            {"context":"src/loadgenerator","image":"loadgen_ecr","immutable":true},
+            {"context":"src/accounts/userservice","image":"userservice_ecr"},
+            {"context":"src/accounts/contacts","image":"contacts_ecr"},
+            {"context":"src/ledger/balancereader","image":"balancereader_ecr"},
+            {"context":"src/ledger/ledgerwriter","image":"ledgerwriter_ecr"},
+            {"context":"src/ledger/transactionhistory","image":"transactionhistory_ecr"},
+            {"context":"src/components/finops","image":"krr-analyzer","version":"v0.1.36"},
+            {"context":"src/nat-controller","image":"nat-controller"},
+            {"context":"src/waiting-room","image":"waiting-room-frontend","target":"frontend"},
+            {"context":"src/waiting-room","image":"waiting-room-admission-gateway","target":"admission-gateway"},
+            {"context":"src/waiting-room","image":"waiting-room-ticket-api","target":"ticket-api"},
+            {"context":"src/waiting-room","image":"waiting-room-admission-worker","target":"admission-worker","build_contexts":"backend_queue=src/backend-queue"},
+            {"context":"src/waiting-room","image":"waiting-room-socket","target":"socket"},
+            {"context":"src/backend-queue","image":"backend-queue"}
+          ]'
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "${SELECTED_SERVICE:-all}" = "all" ]; then
+              SVCS=$(jq -c '.' <<< "$CATALOG")
+            else
+              SVCS=$(jq -c --arg svc "$SELECTED_SERVICE" '[.[] | select(.image == $svc)]' <<< "$CATALOG")
+            fi
+
+            if [ "${SELECTED_ENV:-all}" = "all" ]; then
+              ENVS='["sunggyu","minki"]'
+            else
+              ENVS=$(jq -nc --arg env "$SELECTED_ENV" '[$env]')
+            fi
+          else
+            SVCS=$(jq -c --argjson changed "$CHANGED_JSON" '[.[] | select(.image as $img | $changed | index($img) != null)]' <<< "$CATALOG")
+            ENVS='["sunggyu","minki"]'
+          fi
+
+          # GitHub Actions matrix에서 환경 × 서비스 조합을 생성하기 위해 jq로 평탄화
+          MATRIX=$(jq -nc --argjson envs "$ENVS" --argjson svcs "$SVCS" '[ $envs[] as $env | $svcs[] | . + {target_env: $env} ]')
+
+          SVC_COUNT=$(jq 'length' <<< "$SVCS")
+          JOB_COUNT=$(jq 'length' <<< "$MATRIX")
+          if [ "$JOB_COUNT" -gt 0 ]; then
+            HAS_CHANGES="true"
+          else
+            HAS_CHANGES="false"
+          fi
+
+          {
+            echo "matrix=$MATRIX"
+            echo "has_changes=$HAS_CHANGES"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### 빌드 대상 이미지 (${SVC_COUNT}개) × 환경 ($(jq -r 'join(", ")' <<< "$ENVS"))"
+            if [ "$SVC_COUNT" -gt 0 ]; then
+              jq -r '.[] | "- `\(.image)` (\(.context))"' <<< "$SVCS"
+            else
+              echo "- 변경된 서비스 파일이 없어 빌드를 건너뜁니다."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ matrix.target_env }}
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          - context: src/frontend
-            image: frontend_ecr
-          - context: src/loadgenerator
-            image: loadgen_ecr
-            immutable: true
-          - context: src/accounts/userservice
-            image: userservice_ecr
-          - context: src/accounts/contacts
-            image: contacts_ecr
-          - context: src/ledger/balancereader
-            image: balancereader_ecr
-          - context: src/ledger/ledgerwriter
-            image: ledgerwriter_ecr
-          - context: src/ledger/transactionhistory
-            image: transactionhistory_ecr
-          - context: src/components/finops
-            image: krr-analyzer
-            version: v0.1.36
-          - context: src/nat-controller
-            image: nat-controller
-          - context: src/waiting-room
-            image: waiting-room-frontend
-            target: frontend
-          - context: src/waiting-room
-            image: waiting-room-admission-gateway
-            target: admission-gateway
-          - context: src/waiting-room
-            image: waiting-room-ticket-api
-            target: ticket-api
-          - context: src/waiting-room
-            image: waiting-room-admission-worker
-            target: admission-worker
-            build_contexts: backend_queue=src/backend-queue
-          - context: src/waiting-room
-            image: waiting-room-socket
-            target: socket
-          - context: src/backend-queue
-            image: backend-queue
+        include: ${{ fromJson(needs.detect-changes.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
-      
+
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ECR_PUSH_ROLE_ARN }}
@@ -92,3 +230,16 @@ jobs:
             ${{ !matrix.immutable && format('{0}/{1}:latest', steps.ecr.outputs.registry, matrix.image) || '' }}
             ${{ steps.ecr.outputs.registry }}/${{ matrix.image }}:sha-${{ github.sha }}
             ${{ matrix.version && format('{0}/{1}:{2}', steps.ecr.outputs.registry, matrix.image, matrix.version) || '' }}
+
+      - name: Scan image for vulnerabilities (Trivy)
+        # 동일 이미지 중복 스캔 방지: 기본은 sunggyu에서만 실행 (minki 단독 수동 실행 시에도 수행)
+        if: steps.immutable-image.outputs.exists != 'true' && (matrix.target_env == 'sunggyu' || inputs.target_env == 'minki')
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.ecr.outputs.registry }}/${{ matrix.image }}:sha-${{ github.sha }}
+          format: table
+          # 초기 도입 단계에서는 리포트만 출력하고, 베이스 이미지 취약점 정리 후 '1'로 전환합니다.
+          exit-code: '0'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
